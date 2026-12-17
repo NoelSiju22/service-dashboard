@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Service health – morning check</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--fg:#16191d;--mute:#667085;--line:#e4e7ec;--bad:#b42318;--badbg:#fef3f2;--ok:#067647;--acc:#2f5bea}
+@media(prefers-color-scheme:dark){:root{--bg:#111418;--card:#1a1f26;--fg:#eceff3;--mute:#98a2b3;--line:#2b323c;--bad:#ff8a80;--badbg:#3a1d1b;--ok:#47cd89;--acc:#8ab0ff}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,sans-serif}
+main{max-width:1050px;margin:0 auto;padding:20px 16px 48px}
+header{display:flex;flex-wrap:wrap;gap:12px;align-items:end;justify-content:space-between;margin-bottom:16px}
+h1{font-size:20px;margin:0}label{font-size:12px;color:var(--mute);display:flex;flex-direction:column;gap:2px}
+select,input{font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg)}
+.filters{display:flex;gap:10px;flex-wrap:wrap}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin-bottom:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+.card .k{font-size:12px;color:var(--mute);text-transform:uppercase;letter-spacing:.04em}.card .v{font-size:28px;font-weight:650;margin:2px 0}.card .s{font-size:13px;color:var(--mute)}
+.alert{background:var(--badbg);border:1px solid var(--bad);border-radius:10px;padding:12px 16px;margin-bottom:16px}
+.alert b{color:var(--bad)}.alert ul{margin:6px 0 0;padding-left:18px}.alert.ok{background:var(--card);border-color:var(--line)}
+.alert a,.link{color:var(--acc);cursor:pointer;text-decoration:underline;background:none;border:0;padding:0;font:inherit}
+.wrap{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:10px}
+table{border-collapse:collapse;width:100%;min-width:760px}th,td{padding:9px 12px;text-align:right;border-bottom:1px solid var(--line);white-space:nowrap}
+th{font-size:12px;color:var(--mute);font-weight:600}th:first-child,td:first-child{text-align:left}tr:last-child td{border-bottom:0}
+.bad{color:var(--bad);font-weight:600}.mute{color:var(--mute);font-size:12px}tr.flag{background:var(--badbg)}
+details{margin-top:18px;color:var(--mute);font-size:13px}details li{margin:3px 0}
+</style></head><body><main>
+<header><h1>Service health <span class="mute" id="range"></span></h1>
+<div class="filters">
+<label>Service<select id="service"><option value="">All services</option></select></label>
+<label>From<input type="date" id="from"></label><label>To<input type="date" id="to"></label></div></header>
+<div id="alerts"></div><div class="cards" id="cards"></div>
+<div class="wrap"><table><thead><tr><th>Service</th><th>Requests</th><th>Error rate</th><th>p95 (median)</th><th>Cost</th><th>$ / 1k req</th><th>Error rate by day</th></tr></thead><tbody id="rows"></tbody></table></div>
+<details id="quality"><summary>Data notes (<span id="qn">0</span> adjustments made to the raw data)</summary><ul id="qlist"></ul></details>
+</main><script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const pc = (v, d = 2) => (v === null ? '–' : (v * 100).toFixed(d) + '%');
+const n = (v) => (v === null ? '–' : Math.round(v).toLocaleString());
+const usd = (v, d = 0) => (v === null ? '–' : '$' + v.toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d }));
+const delta = (d, bad = 0.15) => d === null ? '' : `<span class="${d > bad ? 'bad' : 'mute'}"> ${d > 0 ? '▲' : '▼'}${Math.abs(d * 100).toFixed(0)}%</span>`;
+function spark(series) {
+  const v = series.map((p) => p.errorRate); const ok = v.filter((x) => x !== null); if (ok.length < 2) return '';
+  const max = Math.max(...ok) || 1, w = 120, h = 24;
+  const pts = v.map((x, i) => x === null ? null : `${(i / (v.length - 1) * w).toFixed(1)},${(h - (x / max) * (h - 2) - 1).toFixed(1)}`).filter(Boolean).join(' ');
+  return `<svg width="${w}" height="${h}" role="img" aria-label="error rate trend"><polyline points="${pts}" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>`;
+}
+async function load() {
+  const q = new URLSearchParams(); for (const k of ['service', 'from', 'to']) if ($(k).value) q.set(k, $(k).value);
+  const res = await fetch('/api/summary?' + q); const d = await res.json();
+  if (!res.ok) { $('alerts').innerHTML = `<div class="alert"><b>${esc(d.error)}</b></div>`; return; }
+  if (!$('service').options[1]) { $('service').innerHTML += d.services.map((s) => `<option>${esc(s)}</option>`).join(''); $('from').min = $('to').min = d.dateMin; $('from').max = $('to').max = d.dateMax; }
+  const k = d.kpis, win = d.range.compared;
+  $('range').textContent = d.range.from ? `${d.range.from} → ${d.range.to} (${d.range.days} days)` : 'no data in range';
+  $('alerts').innerHTML = !win ? '<div class="alert ok">Pick a range of at least 14 days to see week-over-week problems.</div>'
+    : d.flags.length ? `<div class="alert"><b>${k.attentionCount} of ${k.serviceCount} service${k.serviceCount > 1 ? 's' : ''} getting worse</b> (last 7 days vs the 7 before)<ul>${d.flags.map((f) => `<li><button class="link" data-s="${esc(f.service)}">${esc(f.service)}</button>: ${esc(f.message)}</li>`).join('')}</ul></div>`
+    : '<div class="alert ok"><b style="color:var(--ok)">Nothing is trending worse.</b> No service crossed the error or latency thresholds.</div>';
+  $('cards').innerHTML = [
+    ['Needs attention', win ? `${k.attentionCount} / ${k.serviceCount}` : '–', k.attentionServices.join(', ') || 'none flagged'],
+    [win ? 'Error rate, last 7 days' : 'Error rate', pc(k.errorRate), k.errorRatePrior !== null ? `was ${pc(k.errorRatePrior)} the week before` : 'whole selected range'],
+    ['Spend', usd(k.spend), `${usd(k.costPer1k, 3)} per 1k requests` + (k.costPer1kPrior ? (Math.abs(k.costPer1kRecent / k.costPer1kPrior - 1) < 0.05 ? ' (steady)' : ' (changing)') : '')],
+  ].map(([a, b, c]) => `<div class="card"><div class="k">${a}</div><div class="v">${b}</div><div class="s">${esc(c)}</div></div>`).join('');
+  const flagged = new Set(d.flags.map((f) => f.service));
+  $('rows').innerHTML = d.rows.map((r) => `<tr class="${flagged.has(r.service) ? 'flag' : ''}"><td><b>${esc(r.service)}</b> <span class="mute">${esc(r.region)}</span></td><td>${n(r.requests)}</td>
+    <td>${pc(r.errorRate)}${delta(r.errorDelta, 0.5)}</td><td>${n(r.p95)} ms${delta(r.p95Delta, 0.25)}</td><td>${usd(r.cost)}</td><td>${usd(r.costPer1k, 3)}</td><td>${spark(r.series)}</td></tr>`).join('');
+}
+fetch('/api/quality').then((r) => r.json()).then((q) => { $('qn').textContent = q.length; $('qlist').innerHTML = q.map((i) => `<li>${esc(i.detail)}</li>`).join(''); });
+for (const id of ['service', 'from', 'to']) $(id).addEventListener('change', load);
+$('alerts').addEventListener('click', (e) => { if (e.target.dataset.s) { $('service').value = e.target.dataset.s; load(); } });
+load();
+</script></body></html>
